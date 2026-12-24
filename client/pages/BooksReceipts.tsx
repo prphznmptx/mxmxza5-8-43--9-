@@ -83,7 +83,7 @@ const fieldLabels = (kind: DocumentKind) => {
     return { party: "Vendor / description", date: "Date", total: "Total on receipt", subtotal: "Amount before tax (calculated)", notOnDocument: "Date not on receipt", approve: "Approve as expense" };
   }
   if (kind === "supplier_invoice") {
-    return { party: "Supplier", date: "Invoice date", total: "Total on invoice", subtotal: "Amount before tax (calculated)", notOnDocument: "Date not on invoice", approve: "Approve as expense" };
+    return { party: "Supplier", date: "Invoice date", total: "Total on invoice", subtotal: "Amount before tax (calculated)", notOnDocument: "Date not on invoice", approve: "Approve as unpaid bill" };
   }
   return { party: "Customer", date: "Issue date", total: "Total on invoice", subtotal: "Subtotal before tax (calculated)", notOnDocument: "Date not on invoice", approve: "Create sales invoice" };
 };
@@ -298,7 +298,9 @@ const BooksReceipts = ({ organizationId, baseCurrency, vatRegistered, onApproved
     }
     toast(kind === "sales_invoice"
       ? { title: "Sales invoice created", description: "The scanned invoice is now in Books invoices as sent." }
-      : { title: "Expense created", description: "The document is now a Books expense and has been posted to the ledger." });
+      : kind === "supplier_invoice"
+        ? { title: "Unpaid bill recorded", description: "The supplier invoice is recorded as an unpaid expense. Mark it paid in Expenses after you pay it." }
+        : { title: "Expense created", description: "The document is now a Books expense and has been posted to the ledger." });
     setEdits((current) => {
       const next = { ...current };
       delete next[receipt.id];
