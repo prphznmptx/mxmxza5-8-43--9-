@@ -580,12 +580,32 @@ async function extractReceipt(model: string, file: Buffer, mimeType: string, kin
       contents: [{ parts: [{ inline_data: { mime_type: mimeType, data: file.toString("base64") } }, { text: DOCUMENT_PROMPTS[kind] }] }],
       generationConfig: { responseMimeType: "application/json", responseSchema: receiptSchema, temperature: 0 },
     }),
+    signal: AbortSignal.timeout(45_000),
   });
   if (!response.ok) throw new Error(`Receipt reading failed with status ${response.status}`);
   const body = await response.json() as { candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }> };
   const text = body.candidates?.[0]?.content?.parts?.[0]?.text;
   if (!text) throw new Error("Receipt reading returned no data");
   return JSON.parse(text) as ReceiptExtraction;
+}
+
+function isTransientReceiptError(error: unknown): boolean {
+  const message = safeError(error);
+  return error instanceof TypeError
+    || (error instanceof Error && ["AbortError", "TimeoutError"].includes(error.name))
+    || /status (408|425|429|5\d\d)\b/i.test(message);
+}
+
+async function extractReceiptWithRetry(model: string, file: Buffer, mimeType: string, kind: DocumentKind): Promise<ReceiptExtraction> {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      return await extractReceipt(model, file, mimeType, kind);
+    } catch (error) {
+      if (!isTransientReceiptError(error) || attempt === 2) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 1000 * (attempt + 1)));
+    }
+  }
+  throw new Error("Receipt reading did not complete");
 }
 
 function receiptProblems(extraction: ReceiptExtraction, kind: DocumentKind): string[] {
@@ -611,6 +631,7 @@ export const processReceipt = onRequest({ region: "us-central1", timeoutSeconds:
     return;
   }
   let claimed = false;
+  let processingAttempts = 0;
   try {
     verifyWebhook(request, raw);
     if (!payload.receiptId || !payload.organizationId) throw new Error("receiptId and organizationId are required");
@@ -621,7 +642,7 @@ export const processReceipt = onRequest({ region: "us-central1", timeoutSeconds:
       .eq("id", payload.receiptId)
       .eq("organization_id", payload.organizationId)
       .eq("status", "pending")
-      .select("storage_key,document_kind")
+      .select("storage_key,document_kind,processing_attempts")
       .maybeSingle();
     if (processing.error) throw processing.error;
     if (!processing.data) {
@@ -629,6 +650,7 @@ export const processReceipt = onRequest({ region: "us-central1", timeoutSeconds:
       return;
     }
     claimed = true;
+    processingAttempts = Number(processing.data.processing_attempts ?? 0);
 
     const storageKey = processing.data.storage_key as string;
     const kind = processing.data.document_kind as DocumentKind;
@@ -636,11 +658,11 @@ export const processReceipt = onRequest({ region: "us-central1", timeoutSeconds:
     const file = await readObject(storageKey);
 
     let modelUsed = RECEIPT_MODELS.primary;
-    let extraction = await extractReceipt(modelUsed, file, mimeType, kind);
+    let extraction = await extractReceiptWithRetry(modelUsed, file, mimeType, kind);
     let problems = receiptProblems(extraction, kind);
     if (problems.length) {
       modelUsed = RECEIPT_MODELS.fallback;
-      extraction = await extractReceipt(modelUsed, file, mimeType, kind);
+      extraction = await extractReceiptWithRetry(modelUsed, file, mimeType, kind);
       problems = receiptProblems(extraction, kind);
     }
 
@@ -652,6 +674,7 @@ export const processReceipt = onRequest({ region: "us-central1", timeoutSeconds:
       .from("books_receipts")
       .update({
         status: "ready",
+        next_attempt_at: null,
         vendor: extraction.vendor,
         receipt_date: extraction.receipt_date,
         invoice_number: kind === "receipt" ? null : extraction.invoice_number?.trim() || null,
@@ -673,9 +696,16 @@ export const processReceipt = onRequest({ region: "us-central1", timeoutSeconds:
   } catch (error) {
     const message = safeError(error);
     if (claimed && payload.receiptId && payload.organizationId) {
+      const retry = isTransientReceiptError(error) && processingAttempts < 3;
       await supabase()
         .from("books_receipts")
-        .update({ status: "failed", error_message: message })
+        .update(retry
+          ? {
+              status: "pending",
+              next_attempt_at: new Date(Date.now() + processingAttempts * 60_000).toISOString(),
+              error_message: `Temporary receipt-reading service issue. Automatic retry after attempt ${processingAttempts} of 3 is scheduled.`,
+            }
+          : { status: "failed", next_attempt_at: null, error_message: message })
         .eq("id", payload.receiptId)
         .eq("organization_id", payload.organizationId)
         .eq("status", "processing");

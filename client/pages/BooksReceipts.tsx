@@ -45,7 +45,7 @@ type Receipt = {
   created_at: string;
 };
 
-type TaxRate = { id: string; name: string; rate_percentage: number; effective_from: string; effective_to: string | null };
+type TaxRate = { id: string; name: string; country_code: string; rate_percentage: number; effective_from: string; effective_to: string | null; confirmed_at: string | null };
 
 type ReviewDraft = {
   description: string;
@@ -75,8 +75,11 @@ const dateNotOnReceipt = (receipt: Receipt) => !(receipt.receipt_date && receipt
 
 const roundCents = (value: number) => Math.round(value * 100) / 100;
 
-const ratesOn = (taxRates: TaxRate[], date: string) =>
+const ratesCovering = (taxRates: TaxRate[], date: string) =>
   taxRates.filter((rate) => rate.effective_from <= date && (!rate.effective_to || rate.effective_to >= date));
+
+const ratesOn = (taxRates: TaxRate[], date: string) =>
+  ratesCovering(taxRates, date).filter((rate) => rate.confirmed_at);
 
 const fieldLabels = (kind: DocumentKind) => {
   if (kind === "receipt") {
@@ -116,14 +119,14 @@ const amountBeforeTax = (draft: ReviewDraft) => roundCents(Number(draft.total ||
 const totalDiffers = (receipt: Receipt, draft: ReviewDraft) =>
   receipt.total_amount != null && Math.abs(Number(draft.total || 0) - receipt.total_amount) > Math.max(1, receipt.total_amount * 0.005);
 
-const BooksReceipts = ({ organizationId, baseCurrency, vatRegistered, onApproved }: { organizationId: string; baseCurrency: string; vatRegistered: boolean; onApproved: () => Promise<void> }) => {
+const BooksReceipts = ({ organizationId, baseCurrency, taxCountryCode, taxRates, vatRegistered, onApproved }: { organizationId: string; baseCurrency: string; taxCountryCode: string; taxRates: TaxRate[]; vatRegistered: boolean; onApproved: () => Promise<void> }) => {
   const { toast } = useToast();
   const [receipts, setReceipts] = useState<Receipt[]>([]);
-  const [taxRates, setTaxRates] = useState<TaxRate[]>([]);
   const [loading, setLoading] = useState(true);
   const [uploading, setUploading] = useState(false);
   const [uploadKind, setUploadKind] = useState<DocumentKind>("receipt");
   const [approvingId, setApprovingId] = useState<string | null>(null);
+  const [retryingId, setRetryingId] = useState<string | null>(null);
   const [edits, setEdits] = useState<Record<string, Partial<ReviewDraft>>>({});
 
   const loadReceipts = useCallback(async () => {
@@ -144,25 +147,6 @@ const BooksReceipts = ({ organizationId, baseCurrency, vatRegistered, onApproved
   useEffect(() => {
     void loadReceipts();
   }, [loadReceipts]);
-
-  useEffect(() => {
-    const loadTaxRates = async () => {
-      const { data, error } = await supabase
-        .from("books_tax_rates")
-        .select("id,name,rate_percentage,effective_from,effective_to")
-        .eq("organization_id", organizationId)
-        .eq("tax_scope", "invoice")
-        .eq("is_active", true)
-        .not("confirmed_at", "is", null)
-        .order("effective_from", { ascending: false });
-      if (error) {
-        toast({ title: "Tax rates could not load", description: error.message, variant: "destructive" });
-        return;
-      }
-      setTaxRates((data ?? []) as TaxRate[]);
-    };
-    void loadTaxRates();
-  }, [organizationId, toast]);
 
   const hasActiveReceipt = receipts.some((item) => item.status === "pending" || item.status === "processing");
   useEffect(() => {
@@ -229,6 +213,23 @@ const BooksReceipts = ({ organizationId, baseCurrency, vatRegistered, onApproved
       toast({ title: "Upload failed", description: error instanceof Error ? error.message : "Please try again.", variant: "destructive" });
     } finally {
       setUploading(false);
+    }
+  };
+
+  const retryReceipt = async (receipt: Receipt) => {
+    setRetryingId(receipt.id);
+    try {
+      const { error } = await supabase.rpc("retry_books_receipt", { p_receipt_id: receipt.id });
+      if (error) {
+        toast({ title: "Reading could not be restarted", description: error.message, variant: "destructive" });
+        return;
+      }
+      toast({ title: "Reading restarted", description: "The same file is being processed again. No expense or invoice is created until you approve it." });
+      await loadReceipts();
+    } catch (error) {
+      toast({ title: "Reading could not be restarted", description: error instanceof Error ? error.message : "Please try again.", variant: "destructive" });
+    } finally {
+      setRetryingId(null);
     }
   };
 
@@ -344,7 +345,10 @@ const BooksReceipts = ({ organizationId, baseCurrency, vatRegistered, onApproved
             const kind = receipt.document_kind;
             const labels = fieldLabels(kind);
             const isInvoice = kind !== "receipt";
-            const applicableRates = ratesOn(taxRates, draft.expenseDate);
+            const dateRates = ratesCovering(taxRates, draft.expenseDate);
+            const applicableRates = dateRates.filter((rate) => rate.confirmed_at);
+            const hasTax = Number(draft.tax || 0) > 0;
+            const nextConfirmedRate = taxRates.filter((rate) => rate.confirmed_at && rate.effective_from > draft.expenseDate).sort((left, right) => left.effective_from.localeCompare(right.effective_from))[0];
             return (
               <div key={receipt.id} className="space-y-3 rounded-md border p-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -358,7 +362,8 @@ const BooksReceipts = ({ organizationId, baseCurrency, vatRegistered, onApproved
                   </div>
                 </div>
 
-                {receipt.status === "failed" && receipt.error_message && <p className="text-sm text-destructive">{receipt.error_message}</p>}
+                {receipt.status === "pending" && receipt.error_message && <p role="status" className="text-sm text-amber-800">{receipt.error_message}</p>}
+                {receipt.status === "failed" && <div className="space-y-2"><p className="text-sm text-destructive">{receipt.error_message || "Document reading did not complete."}</p><p className="text-xs text-muted-foreground">The file is still attached, and no accounting entry was created. Retry reading to try again.</p><Button type="button" variant="outline" size="sm" disabled={retryingId !== null} onClick={() => void retryReceipt(receipt)}>{retryingId === receipt.id ? "Restarting…" : "Retry reading"}</Button></div>}
                 {receipt.status === "approved" && <p className="text-sm text-muted-foreground">{kind === "sales_invoice" ? "Approved and saved as a sales invoice." : "Approved and recorded as an expense."}</p>}
                 {receipt.validation_notes && isReady && <p className="text-sm text-amber-700">{receipt.validation_notes}</p>}
 
@@ -406,6 +411,7 @@ const BooksReceipts = ({ organizationId, baseCurrency, vatRegistered, onApproved
                           <option value="none">No tax</option>
                           {applicableRates.map((rate) => <option key={rate.id} value={rate.id}>{rate.name} ({rate.rate_percentage}%)</option>)}
                         </select>
+                        {hasTax && applicableRates.length === 0 && <p role="status" className="text-xs text-amber-800">{dateRates.length > 0 ? "A rate covers this date but is not confirmed. Confirm its applicability in Books → Tax settings before using it." : `No confirmed ${taxCountryCode} rate covers ${draft.expenseDate}.${nextConfirmedRate ? ` The next confirmed rate starts ${nextConfirmedRate.effective_from}.` : " No later confirmed rate is configured."} Enter and confirm the legally applicable rate with its actual effective date in Books → Tax settings. Do not choose No tax unless this sale is not taxable.`}</p>}
                       </div>
                     )}
                     {kind === "receipt" && (
