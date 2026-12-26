@@ -29,8 +29,6 @@ type Props = {
   saveIncomeTaxSchedule: () => void;
 };
 
-const today = new Date().toISOString().slice(0, 10);
-
 const countries = [
   ["UG", "Uganda"],
   ["KE", "Kenya"],
@@ -105,7 +103,7 @@ const BooksTaxSettings = ({
         <div className="overflow-x-auto rounded-md border">
           <table className="w-full min-w-[650px]">
             <thead><tr className="border-b bg-muted/30"><th className="p-3 text-left">Rate</th><th className="p-3 text-left">Country</th><th className="p-3 text-left">Effective period</th><th className="p-3 text-left">Status</th></tr></thead>
-            <tbody>{taxRates.filter((rate) => rate.tax_scope === "invoice").map((rate) => <tr key={rate.id} className="border-b"><td className="p-3">{rate.name} · {rate.rate_percentage}%</td><td className="p-3">{rate.country_code}</td><td className="p-3">{rate.effective_from} – {rate.effective_to || "ongoing"}</td><td className="p-3">{rate.confirmed_at ? <Badge>Confirmed</Badge> : rate.effective_from <= today && (!rate.effective_to || rate.effective_to >= today) ? <Button type="button" size="sm" variant="outline" onClick={() => void confirmVatRate(rate.id)}>Confirm rate</Button> : <Badge variant="outline">Historical / future</Badge>}</td></tr>)}</tbody>
+            <tbody>{taxRates.filter((rate) => rate.tax_scope === "invoice").map((rate) => <tr key={rate.id} className="border-b"><td className="p-3">{rate.name} · {rate.rate_percentage}%</td><td className="p-3">{rate.country_code}</td><td className="p-3">{rate.effective_from} – {rate.effective_to || "ongoing"}</td><td className="p-3">{rate.confirmed_at ? <Badge>Confirmed</Badge> : <Button type="button" size="sm" variant="outline" onClick={() => void confirmVatRate(rate.id)}>Confirm period</Button>}</td></tr>)}</tbody>
           </table>
         </div>
         <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
@@ -114,7 +112,7 @@ const BooksTaxSettings = ({
           <TaxField label="Effective from"><Input type="date" value={vatRateForm.effectiveFrom} onChange={(event) => setVatRateForm({ ...vatRateForm, effectiveFrom: event.target.value })} /></TaxField>
           <div className="flex items-end"><Button type="button" onClick={() => void saveVatRate()} disabled={!isTaxProfileSaved || !vatRateForm.name.trim() || !vatRateForm.rate || !vatRateForm.effectiveFrom}>Save and confirm VAT rate</Button></div>
         </div>
-        <p className="text-xs text-muted-foreground">The Uganda VAT 18% entry is an unconfirmed suggestion. Confirm applicability before use. A saved rate closes the prior invoice-tax period without changing invoice snapshots or other tax categories.</p>
+        <p className="text-xs text-muted-foreground">Confirm each period only after verifying its jurisdiction, rate, and effective dates. Historical confirmation makes the rate available for new invoices dated in that period; it does not change existing invoices. Saving a new rate closes overlapping prior periods.</p>
       </CardContent>
     </Card>
 
