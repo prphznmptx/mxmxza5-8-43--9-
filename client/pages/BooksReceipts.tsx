@@ -30,7 +30,11 @@ type Receipt = {
   file_name: string;
   receipt_url: string;
   status: "pending" | "processing" | "ready" | "failed" | "approved";
+  retry_task_enqueued: boolean;
   error_message: string | null;
+  invoice_id: string | null;
+  linked_invoice: { tax_rate_id: string | null; tax_rate_percentage: number } | { tax_rate_id: string | null; tax_rate_percentage: number }[] | null;
+  ocr_total_amount: number | null;
   document_kind: DocumentKind;
   vendor: string | null;
   receipt_date: string | null;
@@ -57,6 +61,7 @@ type ReviewDraft = {
   tip: string;
   tax: string;
   taxRateId: string;
+  customTaxRate: string;
   vatRecoverable: boolean;
   acceptTotalDifference: boolean;
   totalOverrideReason: string;
@@ -81,6 +86,16 @@ const ratesCovering = (taxRates: TaxRate[], date: string) =>
 const ratesOn = (taxRates: TaxRate[], date: string) =>
   ratesCovering(taxRates, date).filter((rate) => rate.confirmed_at);
 
+const applicableTaxRateForDraft = (draft: ReviewDraft, taxRates: TaxRate[]) =>
+  draft.taxRateId === "custom" || draft.taxRateId === "none"
+    ? undefined
+    : ratesOn(taxRates, draft.expenseDate).find((rate) => rate.id === draft.taxRateId);
+
+const friendlyReceiptError = (message: string | null) =>
+  message && /receipt reading failed|\b(408|425|429|5\d\d)\b/i.test(message)
+    ? "We couldn’t read this document. Your file is safe; retry reading or enter the details manually."
+    : message || "We couldn’t read this document.";
+
 const fieldLabels = (kind: DocumentKind) => {
   if (kind === "receipt") {
     return { party: "Vendor / description", date: "Date", total: "Total on receipt", subtotal: "Amount before tax (calculated)", notOnDocument: "Date not on receipt", approve: "Approve as expense" };
@@ -98,6 +113,7 @@ const defaultDraft = (receipt: Receipt, baseCurrency: string, taxRates: TaxRate[
   const total = receipt.total_amount ?? (receipt.subtotal_amount != null ? receipt.subtotal_amount + tax + tip : null);
   const expenseDate = dateNotOnReceipt(receipt) ? todayLocal() : receipt.receipt_date ?? todayLocal();
   const defaultRate = ratesOn(taxRates, expenseDate)[0];
+  const linkedInvoice = Array.isArray(receipt.linked_invoice) ? receipt.linked_invoice[0] : receipt.linked_invoice;
   return {
     description: receipt.vendor ?? receipt.file_name,
     invoiceNumber: receipt.invoice_number ?? "",
@@ -107,7 +123,10 @@ const defaultDraft = (receipt: Receipt, baseCurrency: string, taxRates: TaxRate[
     total: total != null ? String(total) : "",
     tip: isReceipt && receipt.tip_amount != null ? String(receipt.tip_amount) : "",
     tax: receipt.tax_amount != null ? String(receipt.tax_amount) : "",
-    taxRateId: tax > 0 && defaultRate ? defaultRate.id : "none",
+    taxRateId: receipt.invoice_id ? linkedInvoice?.tax_rate_id ?? (tax > 0 ? "custom" : "none") : tax > 0 && defaultRate ? defaultRate.id : tax > 0 ? "custom" : "none",
+    customTaxRate: receipt.invoice_id && linkedInvoice
+      ? String(linkedInvoice.tax_rate_percentage)
+      : "",
     vatRecoverable: tax > 0,
     acceptTotalDifference: false,
     totalOverrideReason: "",
@@ -116,10 +135,12 @@ const defaultDraft = (receipt: Receipt, baseCurrency: string, taxRates: TaxRate[
 
 const amountBeforeTax = (draft: ReviewDraft) => roundCents(Number(draft.total || 0) - Number(draft.tax || 0) - Number(draft.tip || 0));
 
-const totalDiffers = (receipt: Receipt, draft: ReviewDraft) =>
-  receipt.total_amount != null && Math.abs(Number(draft.total || 0) - receipt.total_amount) > Math.max(1, receipt.total_amount * 0.005);
+const totalDiffers = (receipt: Receipt, draft: ReviewDraft) => {
+  const scannedTotal = receipt.ocr_total_amount ?? receipt.total_amount;
+  return scannedTotal != null && Math.abs(Number(draft.total || 0) - scannedTotal) > Math.max(1, scannedTotal * 0.005);
+};
 
-const BooksReceipts = ({ organizationId, baseCurrency, taxCountryCode, taxRates, vatRegistered, onApproved }: { organizationId: string; baseCurrency: string; taxCountryCode: string; taxRates: TaxRate[]; vatRegistered: boolean; onApproved: () => Promise<void> }) => {
+const BooksReceipts = ({ organizationId, baseCurrency, taxCountryCode, taxRates, vatRegistered, onApproved, onOpenTaxSettings }: { organizationId: string; baseCurrency: string; taxCountryCode: string; taxRates: TaxRate[]; vatRegistered: boolean; onApproved: () => Promise<void>; onOpenTaxSettings: () => void }) => {
   const { toast } = useToast();
   const [receipts, setReceipts] = useState<Receipt[]>([]);
   const [loading, setLoading] = useState(true);
@@ -127,12 +148,13 @@ const BooksReceipts = ({ organizationId, baseCurrency, taxCountryCode, taxRates,
   const [uploadKind, setUploadKind] = useState<DocumentKind>("receipt");
   const [approvingId, setApprovingId] = useState<string | null>(null);
   const [retryingId, setRetryingId] = useState<string | null>(null);
+  const [manualEntryIds, setManualEntryIds] = useState<Set<string>>(new Set());
   const [edits, setEdits] = useState<Record<string, Partial<ReviewDraft>>>({});
 
   const loadReceipts = useCallback(async () => {
     const { data, error } = await supabase
       .from("books_receipts")
-      .select("id,file_name,receipt_url,status,error_message,document_kind,vendor,receipt_date,invoice_number,due_date,currency_code,subtotal_amount,tax_amount,tip_amount,total_amount,validation_notes,created_at")
+      .select("id,file_name,receipt_url,status,retry_task_enqueued,error_message,document_kind,vendor,receipt_date,invoice_number,due_date,currency_code,subtotal_amount,tax_amount,tip_amount,total_amount,validation_notes,invoice_id,linked_invoice:books_invoices!books_receipts_invoice_id_fkey(tax_rate_id,tax_rate_percentage),ocr_total_amount,created_at")
       .eq("organization_id", organizationId)
       .order("created_at", { ascending: false })
       .limit(100);
@@ -239,6 +261,119 @@ const BooksReceipts = ({ organizationId, baseCurrency, taxCountryCode, taxRates,
     setEdits((current) => ({ ...current, [receipt.id]: { ...current[receipt.id], ...patch } }));
   };
 
+  const saveScannedSalesInvoice = async (receipt: Receipt, saveAsDraft: boolean) => {
+    const draft = draftFor(receipt);
+    const subtotal = amountBeforeTax(draft);
+    const tax = Number(draft.tax || 0);
+    const tip = Number(draft.tip || 0);
+    if (!draft.description.trim() || !draft.expenseDate || !(subtotal > 0) || !(tax >= 0) || !(tip >= 0)) {
+      toast({ title: "Check the invoice details", description: "Enter a customer, issue date, subtotal, and tax of zero or more.", variant: "destructive" });
+      return;
+    }
+    if (!draft.invoiceNumber.trim()) {
+      toast({ title: "Enter the invoice number", description: "Sales invoices need their number to be recorded.", variant: "destructive" });
+      return;
+    }
+    if (!draft.dueDate || draft.dueDate < draft.expenseDate) {
+      toast({ title: "Check the due date", description: "Enter a due date on or after the issue date.", variant: "destructive" });
+      return;
+    }
+    if (draft.taxRateId === "none" && tax > 0) {
+      toast({ title: "Choose how to record the tax", description: "Keep Captured / one-off for this invoice, choose a matching confirmed rate, or set tax to zero only if appropriate.", variant: "destructive" });
+      return;
+    }
+    const customRate = Number(draft.customTaxRate || 0);
+    if (draft.taxRateId === "custom" && (!Number.isFinite(customRate) || customRate < 0 || customRate > 100)) {
+      toast({ title: "Check the one-off tax rate", description: "Enter a rate from 0% to 100%.", variant: "destructive" });
+      return;
+    }
+
+    const overrideTotal = draft.acceptTotalDifference && totalDiffers(receipt, draft);
+    const selectedRate = applicableTaxRateForDraft(draft, taxRates);
+    if (draft.taxRateId !== "custom" && draft.taxRateId !== "none" && !selectedRate) {
+      toast({ title: "Tax rates changed", description: "Refresh the document list and select a rate that applies to this invoice date.", variant: "destructive" });
+      return;
+    }
+    setApprovingId(receipt.id);
+    const { error } = await supabase.rpc("save_books_scanned_sales_invoice", {
+      p_receipt_id: receipt.id,
+      p_invoice_number: draft.invoiceNumber.trim(),
+      p_customer_name: draft.description.trim(),
+      p_issue_date: draft.expenseDate,
+      p_due_date: draft.dueDate,
+      p_currency_code: draft.currency,
+      p_subtotal: subtotal,
+      p_tax_amount: tax,
+      p_total_amount: Number(draft.total),
+      p_tax_rate_id: selectedRate?.id ?? null,
+      p_tax_rate_percentage: selectedRate?.rate_percentage ?? (draft.taxRateId === "custom" ? customRate : 0),
+      p_total_override: overrideTotal,
+      p_total_override_reason: overrideTotal ? draft.totalOverrideReason.trim() : null,
+      p_date_not_on_receipt: dateNotOnReceipt(receipt),
+      p_save_as_draft: saveAsDraft,
+    });
+    setApprovingId(null);
+    if (error) {
+      toast({ title: saveAsDraft ? "Draft could not be saved" : "Invoice could not be approved", description: error.message, variant: "destructive" });
+      return;
+    }
+    toast(saveAsDraft
+      ? { title: "Invoice draft saved", description: "Your scanned details and captured tax are saved in Books invoices as a draft." }
+      : { title: "Sales invoice approved", description: selectedRate ? "The invoice was saved using the confirmed tax rate." : "The captured tax was saved on this invoice only. Verify it before filing." });
+    setManualEntryIds((current) => {
+      const next = new Set(current);
+      next.delete(receipt.id);
+      return next;
+    });
+    setEdits((current) => {
+      const next = { ...current };
+      delete next[receipt.id];
+      return next;
+    });
+    await Promise.all([loadReceipts(), onApproved()]);
+  };
+
+  const saveManualEntry = async (receipt: Receipt) => {
+    const draft = draftFor(receipt);
+    const subtotal = amountBeforeTax(draft);
+    const tax = Number(draft.tax || 0);
+    const tip = Number(draft.tip || 0);
+    const total = Number(draft.total || 0);
+    if (!draft.description.trim() || !draft.expenseDate || !(subtotal > 0) || !(tax >= 0) || !(tip >= 0) || !(total > 0)) {
+      toast({ title: "Check the document details", description: "Enter a name, date, total, and valid tax and tip amounts.", variant: "destructive" });
+      return;
+    }
+    if (receipt.document_kind === "supplier_invoice" && !draft.invoiceNumber.trim()) {
+      toast({ title: "Enter the invoice number", description: "Supplier invoices need their number to be recorded.", variant: "destructive" });
+      return;
+    }
+    setApprovingId(receipt.id);
+    const { error } = await supabase.rpc("save_books_receipt_manual_entry", {
+      p_receipt_id: receipt.id,
+      p_vendor: draft.description.trim(),
+      p_receipt_date: draft.expenseDate,
+      p_invoice_number: draft.invoiceNumber.trim() || null,
+      p_due_date: draft.dueDate || null,
+      p_currency_code: draft.currency,
+      p_subtotal: subtotal,
+      p_tax_amount: tax,
+      p_tip_amount: tip,
+      p_total_amount: total,
+    });
+    setApprovingId(null);
+    if (error) {
+      toast({ title: "Manual details could not be saved", description: error.message, variant: "destructive" });
+      return;
+    }
+    toast({ title: "Manual details saved", description: "Review the details, then approve them to create the Books entry." });
+    setManualEntryIds((current) => {
+      const next = new Set(current);
+      next.delete(receipt.id);
+      return next;
+    });
+    await loadReceipts();
+  };
+
   const approve = async (receipt: Receipt) => {
     const draft = draftFor(receipt);
     const kind = receipt.document_kind;
@@ -257,11 +392,6 @@ const BooksReceipts = ({ organizationId, baseCurrency, taxCountryCode, taxRates,
       toast({ title: "Check the due date", description: "Enter a due date on or after the issue date.", variant: "destructive" });
       return;
     }
-    if (kind === "sales_invoice" && tax > 0 && draft.taxRateId === "none") {
-      toast({ title: "Choose the tax rate", description: "Select the tax rate that applies to this invoice, or set tax to zero.", variant: "destructive" });
-      return;
-    }
-
     const overrideTotal = draft.acceptTotalDifference && totalDiffers(receipt, draft);
     const overrideReason = overrideTotal ? draft.totalOverrideReason.trim() : null;
     setApprovingId(receipt.id);
@@ -357,18 +487,21 @@ const BooksReceipts = ({ organizationId, baseCurrency, taxCountryCode, taxRates,
                     <p className="text-xs text-muted-foreground">{documentKindLabel(kind)} · uploaded {new Date(receipt.created_at).toLocaleString("en-GB")}</p>
                   </div>
                   <div className="flex items-center gap-2">
-                    <Badge variant={receipt.status === "failed" ? "destructive" : receipt.status === "ready" || receipt.status === "approved" ? "default" : "outline"}>{receipt.status}</Badge>
+                    <Badge variant={receipt.status === "failed" ? "destructive" : receipt.status === "ready" || receipt.status === "approved" ? "default" : "outline"}>{receipt.status === "processing" ? "Scanning…" : receipt.status === "pending" && receipt.retry_task_enqueued ? "Retrying automatically…" : receipt.status === "pending" ? "Scanning…" : receipt.status}</Badge>
                     <Button type="button" variant="ghost" size="sm" onClick={() => void downloadBooksDocument(receipt.receipt_url)}>View file</Button>
                   </div>
                 </div>
 
-                {receipt.status === "pending" && receipt.error_message && <p role="status" className="text-sm text-amber-800">{receipt.error_message}</p>}
-                {receipt.status === "failed" && <div className="space-y-2"><p className="text-sm text-destructive">{receipt.error_message || "Document reading did not complete."}</p><p className="text-xs text-muted-foreground">The file is still attached, and no accounting entry was created. Retry reading to try again.</p><Button type="button" variant="outline" size="sm" disabled={retryingId !== null} onClick={() => void retryReceipt(receipt)}>{retryingId === receipt.id ? "Restarting…" : "Retry reading"}</Button></div>}
+                {(receipt.status === "pending" || receipt.status === "processing") && <div className="space-y-2"><p role="status" className="text-sm text-muted-foreground">{receipt.error_message ? friendlyReceiptError(receipt.error_message) : "Scanning document…"}</p>{!manualEntryIds.has(receipt.id) && <Button type="button" variant="outline" size="sm" onClick={() => setManualEntryIds((current) => new Set(current).add(receipt.id))}>Enter details manually</Button>}</div>}
+                {receipt.status === "failed" && <div className="space-y-2"><p className="text-sm text-destructive">{friendlyReceiptError(receipt.error_message)}</p><p className="text-xs text-muted-foreground">Your file is safe, and no accounting entry has been created.</p><div className="flex flex-wrap gap-2"><Button type="button" variant="outline" size="sm" disabled={retryingId !== null} onClick={() => void retryReceipt(receipt)}>{retryingId === receipt.id ? "Restarting…" : "Retry reading"}</Button>{!manualEntryIds.has(receipt.id) && <Button type="button" variant="outline" size="sm" onClick={() => setManualEntryIds((current) => new Set(current).add(receipt.id))}>Enter details manually</Button>}</div></div>}
                 {receipt.status === "approved" && <p className="text-sm text-muted-foreground">{kind === "sales_invoice" ? "Approved and saved as a sales invoice." : "Approved and recorded as an expense."}</p>}
                 {receipt.validation_notes && isReady && <p className="text-sm text-amber-700">{receipt.validation_notes}</p>}
 
-                {isReady && (
+                {receipt.invoice_id && receipt.status === "ready" && <p className="text-sm text-muted-foreground">Draft saved in Books invoices. Continue editing or approve it here.</p>}
+
+                {(isReady || manualEntryIds.has(receipt.id)) && (
                   <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-8">
+                    <div className="flex justify-end lg:col-span-8">{manualEntryIds.has(receipt.id) && !isReady && <Button type="button" variant="ghost" size="sm" onClick={() => setManualEntryIds((current) => { const next = new Set(current); next.delete(receipt.id); return next; })}>Close manual entry</Button>}</div>
                     <div className="space-y-1 lg:col-span-2">
                       <label className="text-xs font-medium" htmlFor={`receipt-description-${receipt.id}`}>{labels.party}</label>
                       <Input id={`receipt-description-${receipt.id}`} value={draft.description} onChange={(event) => updateDraft(receipt, { description: event.target.value })} />
@@ -408,10 +541,12 @@ const BooksReceipts = ({ organizationId, baseCurrency, taxCountryCode, taxRates,
                       <div className="space-y-1">
                         <label className="text-xs font-medium" htmlFor={`receipt-tax-rate-${receipt.id}`}>Tax rate</label>
                         <select id={`receipt-tax-rate-${receipt.id}`} className="flex h-10 w-full rounded-md border border-input bg-background px-3 text-sm" value={draft.taxRateId} onChange={(event) => updateDraft(receipt, { taxRateId: event.target.value })}>
+                          <option value="custom">Captured / one-off for this invoice</option>
                           <option value="none">No tax</option>
                           {applicableRates.map((rate) => <option key={rate.id} value={rate.id}>{rate.name} ({rate.rate_percentage}%)</option>)}
                         </select>
-                        {hasTax && applicableRates.length === 0 && <p role="status" className="text-xs text-amber-800">{dateRates.length > 0 ? "A rate covers this date but is not confirmed. Confirm its applicability in Books → Tax settings before using it." : `No confirmed ${taxCountryCode} rate covers ${draft.expenseDate}.${nextConfirmedRate ? ` The next confirmed rate starts ${nextConfirmedRate.effective_from}.` : " No later confirmed rate is configured."} Enter and confirm the legally applicable rate with its actual effective date in Books → Tax settings. Do not choose No tax unless this sale is not taxable.`}</p>}
+                        {draft.taxRateId === "custom" && <div className="space-y-1"><label className="text-xs font-medium" htmlFor={`receipt-custom-tax-rate-${receipt.id}`}>One-off rate (%) · optional</label><Input id={`receipt-custom-tax-rate-${receipt.id}`} type="number" min="0" max="100" step="0.0001" value={draft.customTaxRate} onChange={(event) => updateDraft(receipt, { customTaxRate: event.target.value })} /><p className="text-xs text-muted-foreground">Enter the rate if known. The captured tax amount is saved as entered and this does not change Tax settings.</p></div>}
+                        {hasTax && applicableRates.length === 0 && <div role="status" className="space-y-1 text-xs text-amber-800"><p>{dateRates.length > 0 ? "A rate covers this date but is not confirmed." : `No confirmed ${taxCountryCode} rate covers ${draft.expenseDate}.${nextConfirmedRate ? ` The next confirmed rate starts ${nextConfirmedRate.effective_from}.` : " No later confirmed rate is configured."}`} You can use the captured tax or enter a one-off rate for this invoice, save it as a draft, or approve it as captured after review.</p><Button type="button" variant="link" size="sm" className="h-auto p-0 text-amber-900" onClick={onOpenTaxSettings}>Fix in Tax Settings</Button></div>}
                       </div>
                     )}
                     {kind === "receipt" && (
@@ -426,8 +561,8 @@ const BooksReceipts = ({ organizationId, baseCurrency, taxCountryCode, taxRates,
                     </div>
                     <div className="flex flex-wrap items-end justify-between gap-3 lg:col-span-8">
                       <div className="space-y-2">
-                        {receipt.total_amount != null && (
-                          <p className="text-sm text-muted-foreground">Read as {formatAmount(receipt.total_amount)} {receipt.currency_code}</p>
+                        {(receipt.ocr_total_amount ?? receipt.total_amount) != null && (
+                          <p className="text-sm text-muted-foreground">Read as {formatAmount(receipt.ocr_total_amount ?? receipt.total_amount!)} {receipt.currency_code}</p>
                         )}
                         {totalDiffers(receipt, draft) && (
                           <div className="space-y-2">
@@ -447,9 +582,13 @@ const BooksReceipts = ({ organizationId, baseCurrency, taxCountryCode, taxRates,
                           </label>
                         )}
                       </div>
-                      <Button type="button" onClick={() => void approve(receipt)} disabled={approvingId === receipt.id || (totalDiffers(receipt, draft) && (!draft.acceptTotalDifference || !draft.totalOverrideReason.trim()))}>
-                        {approvingId === receipt.id ? "Saving…" : labels.approve}
-                      </Button>
+                      <div className="flex flex-wrap gap-2">
+                        {kind === "sales_invoice" && <Button type="button" variant="outline" onClick={() => void saveScannedSalesInvoice(receipt, true)} disabled={approvingId === receipt.id}>{approvingId === receipt.id ? "Saving…" : "Save as draft"}</Button>}
+                        {manualEntryIds.has(receipt.id) && kind !== "sales_invoice" && <Button type="button" variant="outline" onClick={() => void saveManualEntry(receipt)} disabled={approvingId === receipt.id}>{approvingId === receipt.id ? "Saving…" : "Save details"}</Button>}
+                        {(isReady || kind === "sales_invoice") && <Button type="button" onClick={() => kind === "sales_invoice" ? void saveScannedSalesInvoice(receipt, false) : void approve(receipt)} disabled={approvingId === receipt.id || (totalDiffers(receipt, draft) && (!draft.acceptTotalDifference || !draft.totalOverrideReason.trim()))}>
+                          {approvingId === receipt.id ? "Saving…" : kind === "sales_invoice" && draft.taxRateId === "custom" && hasTax ? "Approve as captured" : labels.approve}
+                        </Button>}
+                      </div>
                     </div>
                   </div>
                 )}

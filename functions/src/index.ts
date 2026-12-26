@@ -5,9 +5,14 @@ import { S3Client, GetObjectCommand, PutObjectCommand } from "@aws-sdk/client-s3
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { parse } from "csv-parse";
 import { onRequest } from "firebase-functions/v2/https";
+import { onTaskDispatched } from "firebase-functions/v2/tasks";
+import { getApps, initializeApp } from "firebase-admin/app";
+import { getFunctions } from "firebase-admin/functions";
 import PDFDocument from "pdfkit";
 import QRCode from "qrcode";
 import { createClient } from "@supabase/supabase-js";
+
+if (!getApps().length) initializeApp();
 
 export { accountFreeTrialsSweep } from "./accountFreeTrials";
 
@@ -596,18 +601,6 @@ function isTransientReceiptError(error: unknown): boolean {
     || /status (408|425|429|5\d\d)\b/i.test(message);
 }
 
-async function extractReceiptWithRetry(model: string, file: Buffer, mimeType: string, kind: DocumentKind): Promise<ReceiptExtraction> {
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    try {
-      return await extractReceipt(model, file, mimeType, kind);
-    } catch (error) {
-      if (!isTransientReceiptError(error) || attempt === 2) throw error;
-      await new Promise((resolve) => setTimeout(resolve, 1000 * (attempt + 1)));
-    }
-  }
-  throw new Error("Receipt reading did not complete");
-}
-
 function receiptProblems(extraction: ReceiptExtraction, kind: DocumentKind): string[] {
   const problems: string[] = [];
   if (!extraction.total_amount || extraction.total_amount <= 0) problems.push("total not found");
@@ -622,33 +615,27 @@ function receiptProblems(extraction: ReceiptExtraction, kind: DocumentKind): str
   return problems;
 }
 
-export const processReceipt = onRequest({ region: "us-central1", timeoutSeconds: 300, memory: "1GiB", secrets: receiptSecrets }, async (request, response) => {
-  const { value, raw } = jsonBody(request);
-  const correlation = correlationId(request, value);
-  const payload = value as ReceiptPayload;
-  if (request.method !== "POST") {
-    response.status(405).json({ ok: false, correlationId: correlation, error: "POST required" });
-    return;
-  }
+const RECEIPT_RETRY_DELAYS_SECONDS = [10, 30, 60, 300] as const;
+const RECEIPT_RETRY_MESSAGE = "The receipt scanner is busy. Your file is safe and we’re automatically retrying; no need to upload it again.";
+const RECEIPT_FAILURE_MESSAGE = "We couldn’t read this document. You can retry reading or enter the details manually.";
+
+async function processReceiptJob(payload: ReceiptPayload, correlation: string): Promise<void> {
   let claimed = false;
   let processingAttempts = 0;
+  const claimToken = randomUUID();
   try {
-    verifyWebhook(request, raw);
     if (!payload.receiptId || !payload.organizationId) throw new Error("receiptId and organizationId are required");
     const client = supabase();
     const processing = await client
       .from("books_receipts")
-      .update({ status: "processing", error_message: null })
+      .update({ status: "processing", processing_token: claimToken, error_message: null })
       .eq("id", payload.receiptId)
       .eq("organization_id", payload.organizationId)
       .eq("status", "pending")
       .select("storage_key,document_kind,processing_attempts")
       .maybeSingle();
     if (processing.error) throw processing.error;
-    if (!processing.data) {
-      response.json({ ok: true, skipped: true, correlationId: correlation });
-      return;
-    }
+    if (!processing.data) return;
     claimed = true;
     processingAttempts = Number(processing.data.processing_attempts ?? 0);
 
@@ -658,11 +645,11 @@ export const processReceipt = onRequest({ region: "us-central1", timeoutSeconds:
     const file = await readObject(storageKey);
 
     let modelUsed = RECEIPT_MODELS.primary;
-    let extraction = await extractReceiptWithRetry(modelUsed, file, mimeType, kind);
+    let extraction = await extractReceipt(modelUsed, file, mimeType, kind);
     let problems = receiptProblems(extraction, kind);
     if (problems.length) {
       modelUsed = RECEIPT_MODELS.fallback;
-      extraction = await extractReceiptWithRetry(modelUsed, file, mimeType, kind);
+      extraction = await extractReceipt(modelUsed, file, mimeType, kind);
       problems = receiptProblems(extraction, kind);
     }
 
@@ -670,11 +657,14 @@ export const processReceipt = onRequest({ region: "us-central1", timeoutSeconds:
       ? extraction.due_date
       : null;
 
-    const { error: updateError } = await client
+    const { data: updated, error: updateError } = await client
       .from("books_receipts")
       .update({
         status: "ready",
+        processing_token: null,
         next_attempt_at: null,
+        error_message: null,
+        ocr_total_amount: extraction.total_amount,
         vendor: extraction.vendor,
         receipt_date: extraction.receipt_date,
         invoice_number: kind === "receipt" ? null : extraction.invoice_number?.trim() || null,
@@ -689,29 +679,78 @@ export const processReceipt = onRequest({ region: "us-central1", timeoutSeconds:
       })
       .eq("id", payload.receiptId)
       .eq("organization_id", payload.organizationId)
-      .eq("status", "processing");
+      .eq("status", "processing")
+      .eq("processing_token", claimToken)
+      .select("id")
+      .maybeSingle();
     if (updateError) throw updateError;
-
-    response.json({ ok: true, modelUsed, flagged: problems.length > 0, correlationId: correlation });
+    if (!updated) logStage("receipt_update", correlation, { operation: "ocr_superseded_by_manual_entry", receiptId: payload.receiptId });
   } catch (error) {
     const message = safeError(error);
-    if (claimed && payload.receiptId && payload.organizationId) {
-      const retry = isTransientReceiptError(error) && processingAttempts < 3;
-      await supabase()
-        .from("books_receipts")
-        .update(retry
-          ? {
-              status: "pending",
-              next_attempt_at: new Date(Date.now() + processingAttempts * 60_000).toISOString(),
-              error_message: `Temporary receipt-reading service issue. Automatic retry after attempt ${processingAttempts} of 3 is scheduled.`,
-            }
-          : { status: "failed", next_attempt_at: null, error_message: message })
-        .eq("id", payload.receiptId)
-        .eq("organization_id", payload.organizationId)
-        .eq("status", "processing");
+    logStage("receipt_update", correlation, { operation: "ocr_failed", receiptId: payload.receiptId, error: message });
+    if (!claimed || !payload.receiptId || !payload.organizationId) return;
+
+    const retryDelay = isTransientReceiptError(error) && processingAttempts <= RECEIPT_RETRY_DELAYS_SECONDS.length
+      ? RECEIPT_RETRY_DELAYS_SECONDS[processingAttempts - 1]
+      : null;
+    const nextAttemptAt = retryDelay ? new Date(Date.now() + retryDelay * 1000).toISOString() : null;
+    const { data: failed, error: updateError } = await supabase()
+      .from("books_receipts")
+      .update({
+        status: retryDelay ? "pending" : "failed",
+        processing_token: null,
+        retry_task_enqueued: Boolean(retryDelay),
+        next_attempt_at: nextAttemptAt,
+        error_message: retryDelay ? RECEIPT_RETRY_MESSAGE : RECEIPT_FAILURE_MESSAGE,
+      })
+      .eq("id", payload.receiptId)
+      .eq("organization_id", payload.organizationId)
+      .eq("status", "processing")
+      .eq("processing_token", claimToken)
+      .select("id")
+      .maybeSingle();
+    if (updateError || !failed) return;
+    if (!retryDelay) return;
+
+    try {
+      await getFunctions().taskQueue<ReceiptPayload>("processReceiptRetry").enqueue(
+        { ...payload, correlationId: correlation },
+        { scheduleDelaySeconds: retryDelay },
+      );
+    } catch (queueError) {
+      await supabase().from("books_receipts").update({ retry_task_enqueued: false }).eq("id", payload.receiptId).eq("status", "pending");
+      logStage("receipt_update", correlation, { operation: "retry_task_enqueue_failed", receiptId: payload.receiptId, error: safeError(queueError) });
     }
-    response.status(claimed ? 500 : 400).json({ ok: false, correlationId: correlation, error: message });
   }
+}
+
+export const processReceipt = onRequest({ region: "us-central1", timeoutSeconds: 300, memory: "1GiB", secrets: receiptSecrets }, async (request, response) => {
+  const { value, raw } = jsonBody(request);
+  const correlation = correlationId(request, value);
+  if (request.method !== "POST") {
+    response.status(405).json({ ok: false, error: "POST required" });
+    return;
+  }
+  try {
+    verifyWebhook(request, raw);
+    await processReceiptJob(value as ReceiptPayload, correlation);
+    response.status(202).json({ ok: true, correlationId: correlation });
+  } catch (error) {
+    logStage("validation", correlation, { operation: "receipt_webhook_rejected", error: safeError(error) });
+    response.status(400).json({ ok: false, correlationId: correlation, error: "Receipt processing request was not accepted" });
+  }
+});
+
+export const processReceiptRetry = onTaskDispatched({
+  region: "us-central1",
+  timeoutSeconds: 300,
+  memory: "1GiB",
+  secrets: receiptSecrets,
+  retryConfig: { maxAttempts: 1 },
+}, async (request) => {
+  const payload = request.data as ReceiptPayload;
+  const correlation = typeof payload.correlationId === "string" ? payload.correlationId : randomUUID();
+  await processReceiptJob(payload, correlation);
 });
 
 type TicketEmailPayload = { deliveryId?: string };
